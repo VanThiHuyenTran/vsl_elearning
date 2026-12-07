@@ -20,19 +20,32 @@ init_db()
 render_nav()
 
 def render_media_video(video_path: str, start_sec: int = 0, end_sec: int = 0) -> None:
+    mime_map = {
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".ogg": "video/ogg",
+        ".ogv": "video/ogg",
+        ".mov": "video/mp4",
+    }
+
     if video_path.startswith(("http://", "https://")):
         source = video_path
+        vid_format = "video/mp4"
     else:
         full_p = BASE_DIR / video_path
         if not full_p.exists():
             st.error(f"Không tìm thấy tệp video tại `{video_path}`.")
             return
-        source = str(full_p)
+        if full_p.stat().st_size == 0:
+            st.error(f"Tệp video `{video_path}` bị rỗng (0 KB). Hãy kiểm tra lại đồng bộ OneDrive.")
+            return
+        source = full_p.read_bytes()
+        vid_format = mime_map.get(full_p.suffix.lower(), "video/mp4")
 
     if end_sec > start_sec:
-        st.video(source, start_time=start_sec, end_time=end_sec)
+        st.video(source, format=vid_format, start_time=start_sec, end_time=end_sec)
     else:
-        st.video(source, start_time=start_sec)
+        st.video(source, format=vid_format, start_time=start_sec)
 
 
 def render_media_image(image_path: str, caption: str = "") -> None:
