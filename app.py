@@ -22,7 +22,7 @@ st.set_page_config(
 )
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 init_db()
-
+render_nav()
 
 def render_sidebar() -> None:
     st.sidebar.markdown("## 🤟 SignLearn AI")

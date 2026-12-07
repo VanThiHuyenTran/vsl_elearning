@@ -104,7 +104,7 @@ tab_import, tab_lessons, tab_signs, tab_ai, tab_users = st.tabs(
 with tab_import:
     st.subheader("1. Nạp bộ video chuẩn từ thư mục `data/videos/`")
     st.write(
-        "Quét toàn bộ file trong `data/videos/static/` (22 chữ tĩnh) và `data/videos/dynamic/` (12 ký hiệu động). "
+        "Quét toàn bộ file trong `data/videos/static/` (20 chữ tĩnh) và `data/videos/dynamic/` (14 ký hiệu động). "
         "Hệ thống sẽ tự tạo bài học, gắn video hướng dẫn, tạo ký hiệu và trích xuất lượt mẫu landmarks đầu tiên."
     )
     if st.button("🚀 Import toàn bộ thư mục `data/videos/` vào CSDL", type="primary"):
