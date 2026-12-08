@@ -287,16 +287,75 @@ class SignRecognitionProcessor(VideoProcessorBase):
         return av.VideoFrame.from_ndarray(img, format="bgr24")
 
 
-RTC_CONFIG = RTCConfiguration({"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]})
+def get_webrtc_config():
+    try:
+        turn_user = st.secrets.get("TURN_USERNAME", "")
+        turn_pass = st.secrets.get("TURN_PASSWORD", "")
+    except Exception:
+        turn_user, turn_pass = "", ""
 
-MEDIA_CONSTRAINTS = {
-    "video": {
-        "width": {"min": 640, "ideal": 1280},
-        "height": {"min": 480, "ideal": 720},
-        "frameRate": {"ideal": 24, "max": 30},
-    },
-    "audio": False,
-}
+    if turn_user and turn_pass:
+        ice_servers = [
+            {"urls": ["stun:stun.relay.metered.ca:80"]},
+            {
+                "urls": ["turn:global.relay.metered.ca:80"],
+                "username": turn_user,
+                "credential": turn_pass,
+            },
+            {
+                "urls": ["turn:global.relay.metered.ca:80?transport=tcp"],
+                "username": turn_user,
+                "credential": turn_pass,
+            },
+            {
+                "urls": ["turn:global.relay.metered.ca:443"],
+                "username": turn_user,
+                "credential": turn_pass,
+            },
+            {
+                "urls": ["turns:global.relay.metered.ca:443?transport=tcp"],
+                "username": turn_user,
+                "credential": turn_pass,
+            },
+        ]
+        return ice_servers, True
+
+    default_servers = [
+        {"urls": ["stun:stun.l.google.com:19302"]},
+        {"urls": ["stun:stun1.l.google.com:19302"]},
+    ]
+    return default_servers, False
+
+
+_ice_servers, _using_turn = get_webrtc_config()
+RTC_CONFIG = RTCConfiguration({"iceServers": _ice_servers})
+
+MEDIA_CONSTRAINTS = (
+    {
+        "video": {
+            "width": {"ideal": 640},
+            "height": {"ideal": 480},
+            "frameRate": {"ideal": 18, "max": 24},
+        },
+        "audio": False,
+    }
+    if _using_turn
+    else {
+        "video": {
+            "width": {"min": 640, "ideal": 1280},
+            "height": {"min": 480, "ideal": 720},
+            "frameRate": {"ideal": 24, "max": 30},
+        },
+        "audio": False,
+    }
+)
+
+with st.sidebar:
+    st.caption(
+        "🌐 WebRTC: **TURN Server (Cloud)**"
+        if _using_turn
+        else "🌐 WebRTC: **STUN (Local)**"
+    )
 
 def render_status_box(hand_detected: bool, label, conf: float, status: str, target_code: str = "") -> None:
     if status == "NO_MODEL":
