@@ -1,7 +1,5 @@
 import threading
 import time
-from collections import deque
-from src.ui_nav import render_nav
 
 import av
 import cv2
@@ -11,7 +9,13 @@ import pandas as pd
 import streamlit as st
 from streamlit_webrtc import RTCConfiguration, VideoProcessorBase, webrtc_streamer
 
-from config import CONFIDENCE_THRESHOLD, CUSTOM_CSS, DYNAMIC_SEQ_LEN, LESSON_LEVELS
+from config import (
+    CONFIDENCE_THRESHOLD,
+    CUSTOM_CSS,
+    DYNAMIC_PREP_SEC,
+    DYNAMIC_RECORD_SEC,
+    LESSON_LEVELS,
+)
 from src.ai_core import SignPredictor, extract_static_from_image
 from src.auth_service import require_login
 from src.db import init_db
@@ -19,20 +23,20 @@ from src.services import (
     create_quiz_for_user,
     get_lesson_detail,
     list_lessons,
-    list_signs,
     log_practice_event,
     submit_quiz_result,
 )
+from src.ui_nav import render_nav
 
 st.set_page_config(page_title="Thực Hành & Kiểm Tra Camera | SignLearn AI", page_icon="📷", layout="wide")
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 init_db()
 render_nav()
+
 user = require_login()
 
 st.title("📷 Thực hành & Kiểm tra Nhận diện qua Camera")
 
-# Thanh chỉnh ngưỡng tin cậy
 with st.sidebar:
     st.subheader("Cấu hình nhận diện AI")
     conf_threshold = st.slider(
@@ -41,12 +45,32 @@ with st.sidebar:
         max_value=0.95,
         value=float(CONFIDENCE_THRESHOLD),
         step=0.05,
-        help="Các dự đoán có độ tin cậy thấp hơn ngưỡng này sẽ báo 'Chưa chắc chắn'.",
+        help="Các dự đoán thấp hơn ngưỡng này sẽ báo 'Chưa chắc chắn'.",
+    )
+    prep_sec = st.slider(
+        "Đếm ngược chuẩn bị (giây)",
+        min_value=0.5,
+        max_value=3.0,
+        value=float(DYNAMIC_PREP_SEC),
+        step=0.5,
+        help="Thời gian chờ sau khi bấm nút để bạn đưa tay vào khung hình.",
+    )
+    record_sec = st.slider(
+        "Thời gian ghi ký hiệu động (giây)",
+        min_value=1.5,
+        max_value=4.5,
+        value=float(DYNAMIC_RECORD_SEC),
+        step=0.2,
+        help="Tăng lên 3.0–3.5s nếu ký hiệu động có nhiều nét phức tạp.",
+    )
+    mirror_cam = st.checkbox(
+        "Lật gương camera (Mirror)",
+        value=False,
+        help="Tắt (khuyên dùng) nếu bộ video huấn luyện quay bằng camera sau / web từ điển. Bật nếu video train quay bằng camera trước bị lật gương.",
     )
 
 predictor = SignPredictor(confidence_threshold=conf_threshold)
 
-# Thông báo minh bạch phạm vi mô hình đang hoạt động
 s_classes = predictor.static_meta["classes"] if predictor.static_meta else []
 d_classes = predictor.dynamic_meta["classes"] if predictor.dynamic_meta else []
 all_supported_codes = sorted(set(s_classes + d_classes))
@@ -54,13 +78,13 @@ all_supported_codes = sorted(set(s_classes + d_classes))
 if not all_supported_codes:
     st.warning(
         "Chưa có mô hình AI nào được kích hoạt. "
-        "Admin cần vào trang **Quản Lý Bài Học → Huấn luyện AI** để huấn luyện và kích hoạt ít nhất 1 phiên bản mô hình trước khi nhận diện."
+        "Admin cần vào trang **Quản Trị Hệ Thống → Huấn luyện AI** để huấn luyện và kích hoạt mô hình."
     )
     st.stop()
 
 st.caption(
-    f"Mô hình đang hoạt động hỗ trợ **{len(s_classes)} ký hiệu tĩnh** và **{len(d_classes)} ký hiệu động** "
-    f"(Ngưỡng tin cậy: {conf_threshold:.0%})."
+    f"Đang kích hoạt: **{len(s_classes)} ký hiệu tĩnh** và **{len(d_classes)} ký hiệu động** "
+    f"| Ngưỡng tin cậy: **{conf_threshold:.0%}** | Ghi động: **{prep_sec:.1f}s chuẩn bị + {record_sec:.1f}s ghi**."
 )
 
 
@@ -70,6 +94,7 @@ class SignRecognitionProcessor(VideoProcessorBase):
         self.lock = threading.Lock()
         self.hands = mp.solutions.hands.Hands(
             static_image_mode=False,
+            model_complexity=0,
             max_num_hands=1,
             min_detection_confidence=0.6,
             min_tracking_confidence=0.5,
@@ -77,124 +102,220 @@ class SignRecognitionProcessor(VideoProcessorBase):
         self.mp_draw = mp.solutions.drawing_utils
         self.predictor = SignPredictor(confidence_threshold=CONFIDENCE_THRESHOLD)
 
-        self.mode = "static"  # 'static' hoặc 'dynamic'
+        self.mode = "static"
         self.target_code = ""
+        self.mirror = False
+        self.prep_sec = DYNAMIC_PREP_SEC
+        self.record_sec = DYNAMIC_RECORD_SEC
+
         self.hand_detected = False
         self.latest_label = None
         self.latest_conf = 0.0
-        self.latest_status = "WAITING"  # WAITING | NO_HAND | OK | UNCERTAIN | NO_MODEL | RECORDING
-        self.recording = False
-        self.seq_landmarks = deque(maxlen=DYNAMIC_SEQ_LEN)
+        self.latest_status = "WAITING"
 
-    def configure(self, mode: str, target_code: str, threshold: float) -> None:
+        self.phase = "IDLE"  # IDLE | COUNTDOWN | RECORDING
+        self.prep_until = 0.0
+        self.record_until = 0.0
+        self.seq_landmarks = []
+
+    def configure(
+        self,
+        mode: str,
+        target_code: str,
+        threshold: float,
+        prep_sec: float,
+        record_sec: float,
+        mirror: bool,
+    ) -> None:
         with self.lock:
             self.predictor.threshold = threshold
+            self.prep_sec = prep_sec
+            self.record_sec = record_sec
+            self.mirror = mirror
             if self.mode != mode or self.target_code != target_code:
                 self.mode = mode
                 self.target_code = target_code
                 self.latest_label = None
                 self.latest_conf = 0.0
                 self.latest_status = "WAITING"
-                self.recording = False
-                self.seq_landmarks.clear()
+                self.phase = "IDLE"
+                self.seq_landmarks = []
 
     def start_dynamic_recording(self) -> None:
+        now = time.time()
         with self.lock:
-            self.seq_landmarks.clear()
-            self.recording = True
+            self.seq_landmarks = []
+            self.prep_until = now + self.prep_sec
+            self.record_until = self.prep_until + self.record_sec
+            self.phase = "COUNTDOWN"
             self.latest_label = None
             self.latest_conf = 0.0
-            self.latest_status = "RECORDING"
+            self.latest_status = "COUNTDOWN"
+
+    def stop_and_predict_now(self) -> None:
+        with self.lock:
+            if self.phase == "RECORDING":
+                self.record_until = time.time()
 
     def get_state(self):
+        now = time.time()
         with self.lock:
+            rem_prep = max(0.0, self.prep_until - now) if self.phase == "COUNTDOWN" else 0.0
+            rem_rec = max(0.0, self.record_until - now) if self.phase == "RECORDING" else 0.0
             return (
                 self.hand_detected,
                 self.latest_label,
                 self.latest_conf,
                 self.latest_status,
                 len(self.seq_landmarks),
-                self.recording,
+                self.phase,
+                rem_prep,
+                rem_rec,
+                self.record_sec,
             )
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
-        img = cv2.flip(img, 1)
+        with self.lock:
+            mirror = self.mirror
+            mode = self.mode
+        if mirror:
+            img = cv2.flip(img, 1)
+
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         res = self.hands.process(rgb)
+        now = time.time()
 
-        with self.lock:
-            mode = self.mode
-            recording = self.recording
-
+        coords = None
         if res.multi_hand_landmarks:
             hand_lm = res.multi_hand_landmarks[0]
             self.mp_draw.draw_landmarks(img, hand_lm, mp.solutions.hands.HAND_CONNECTIONS)
             coords = np.array([[lm.x, lm.y, lm.z] for lm in hand_lm.landmark], dtype=np.float32)
 
-            if mode == "static":
+        seq_to_predict = None
+
+        if mode == "static":
+            if coords is not None:
                 label, conf, status = self.predictor.predict_static(coords)
                 with self.lock:
                     self.hand_detected = True
                     self.latest_label = label
                     self.latest_conf = conf
                     self.latest_status = status
-            elif mode == "dynamic":
+            else:
                 with self.lock:
-                    self.hand_detected = True
-                    if recording:
-                        self.seq_landmarks.append(coords)
-                        if len(self.seq_landmarks) >= DYNAMIC_SEQ_LEN:
-                            seq_arr = np.stack(list(self.seq_landmarks), axis=0)
-                            label, conf, status = self.predictor.predict_dynamic(seq_arr)
-                            self.latest_label = label
-                            self.latest_conf = conf
-                            self.latest_status = status
-                            self.recording = False
-
-                # Vẽ đường di chuyển của đầu ngón trỏ lên khung hình
-                with self.lock:
-                    pts_copy = [c[8, :2] for c in list(self.seq_landmarks)]
-                h, w, _ = img.shape
-                px_pts = [(int(p[0] * w), int(p[1] * h)) for p in pts_copy]
-                for i in range(1, len(px_pts)):
-                    cv2.line(img, px_pts[i - 1], px_pts[i], (0, 215, 255), 3)
-        else:
-            with self.lock:
-                self.hand_detected = False
-                if mode == "static":
+                    self.hand_detected = False
                     self.latest_label = None
                     self.latest_conf = 0.0
                     self.latest_status = "NO_HAND"
+        else:
+            with self.lock:
+                self.hand_detected = coords is not None
+                if self.phase == "COUNTDOWN":
+                    if now >= self.prep_until:
+                        self.phase = "RECORDING"
+                        self.latest_status = "RECORDING"
+                if self.phase == "RECORDING":
+                    if coords is not None and len(self.seq_landmarks) < 240:
+                        self.seq_landmarks.append(coords)
+                    if now >= self.record_until:
+                        seq_to_predict = list(self.seq_landmarks)
+                        self.phase = "IDLE"
 
+            if seq_to_predict is not None:
+                if len(seq_to_predict) >= 5:
+                    seq_arr = np.stack(seq_to_predict, axis=0)
+                    label, conf, status = self.predictor.predict_dynamic(seq_arr)
+                else:
+                    label, conf, status = None, 0.0, "NO_HAND"
+                with self.lock:
+                    self.latest_label = label
+                    self.latest_conf = conf
+                    self.latest_status = status
+
+            # Vẽ quỹ đạo ngón trỏ lên khung hình
+            with self.lock:
+                pts_copy = [c[8, :2] for c in self.seq_landmarks[-90:]]
+            h, w, _ = img.shape
+            px_pts = [(int(p[0] * w), int(p[1] * h)) for p in pts_copy]
+            for i in range(1, len(px_pts)):
+                cv2.line(img, px_pts[i - 1], px_pts[i], (0, 215, 255), 3)
+
+        # Vẽ thanh trạng thái & đồng hồ đếm ngược trực tiếp trên khung hình camera
         with self.lock:
             lbl = self.latest_label if self.latest_label else "---"
             st_txt = self.latest_status
             conf_val = self.latest_conf
             tgt = f"Target: {self.target_code} | " if self.target_code else ""
+            phase = self.phase
+            rem_prep = max(0.0, self.prep_until - now)
+            rem_rec = max(0.0, self.record_until - now)
+            n_frames = len(self.seq_landmarks)
 
         overlay = f"{tgt}Pred: {lbl} ({conf_val:.0%}) [{st_txt}]"
         cv2.rectangle(img, (8, 8), (620, 46), (25, 35, 50), -1)
-        color = (80, 255, 140) if st_txt == "OK" else ((0, 215, 255) if st_txt in ("UNCERTAIN", "RECORDING") else (120, 180, 255))
+        color = (
+            (80, 255, 140)
+            if st_txt == "OK"
+            else ((0, 215, 255) if st_txt in ("UNCERTAIN", "COUNTDOWN", "RECORDING") else (120, 180, 255))
+        )
         cv2.putText(img, overlay, (16, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2)
+
+        if phase == "COUNTDOWN":
+            cv2.rectangle(img, (8, 56), (360, 102), (0, 140, 255), -1)
+            cv2.putText(
+                img,
+                f"CHUAN BI TAY: {rem_prep:.1f}s",
+                (18, 88),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 255, 255),
+                2,
+            )
+        elif phase == "RECORDING":
+            cv2.rectangle(img, (8, 56), (430, 102), (30, 30, 220), -1)
+            cv2.putText(
+                img,
+                f"DANG GHI: {rem_rec:.1f}s ({n_frames} frames)",
+                (18, 88),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.78,
+                (255, 255, 255),
+                2,
+            )
 
         return av.VideoFrame.from_ndarray(img, format="bgr24")
 
 
 RTC_CONFIG = RTCConfiguration({"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]})
 
+MEDIA_CONSTRAINTS = {
+    "video": {
+        "width": {"min": 640, "ideal": 1280},
+        "height": {"min": 480, "ideal": 720},
+        "frameRate": {"ideal": 24, "max": 30},
+    },
+    "audio": False,
+}
 
 def render_status_box(hand_detected: bool, label, conf: float, status: str, target_code: str = "") -> None:
     if status == "NO_MODEL":
         st.error("Loại ký hiệu này chưa có mô hình AI nào đang kích hoạt.")
+    elif status == "DIM_MISMATCH":
+        st.error(
+            "Mô hình Dynamic đang kích hoạt dùng chuẩn đặc trưng cũ (103 chiều). "
+            "Admin cần vào **Quản Trị Hệ Thống → Tab 1** bấm trích xuất lại mẫu Dynamic rồi huấn luyện và kích hoạt phiên bản 293 chiều mới."
+        )
+    elif status == "COUNTDOWN":
+        st.warning("⏳ Chuẩn bị đưa bàn tay vào giữa khung hình...")
     elif status == "RECORDING":
-        st.info("Đang ghi chuỗi chuyển động bàn tay... Hãy thực hiện động tác dứt khoát.")
+        st.info("🔴 Đang ghi chuyển động bàn tay... Hãy thực hiện ký hiệu rõ ràng, dứt khoát.")
     elif not hand_detected and status in ("NO_HAND", "WAITING"):
-        st.warning("Chưa phát hiện bàn tay. Hãy đưa bàn tay vào giữa khung hình nơi đủ ánh sáng.")
+        st.warning("Chưa phát hiện đủ bàn tay. Hãy đưa tay vào giữa khung hình nơi đủ ánh sáng.")
     elif status == "UNCERTAIN":
         st.warning(
             f"AI chưa chắc chắn: dự đoán gần nhất `{label}` ({conf:.0%} < ngưỡng {conf_threshold:.0%}). "
-            "Hãy điều chỉnh góc tay rõ hơn."
+            "Hãy điều chỉnh góc tay hoặc thử đổi tùy chọn Lật gương ở Sidebar."
         )
     elif status == "OK" and label:
         if target_code:
@@ -204,6 +325,31 @@ def render_status_box(hand_detected: bool, label, conf: float, status: str, targ
                 st.error(f"❌ **Chưa chính xác.** Mục tiêu: `{target_code}` — AI nhận diện: `{label}` ({conf:.0%}).")
         else:
             st.success(f"🤟 AI nhận diện: **`{label}`** — Độ tin cậy: **{conf:.0%}**")
+
+
+def render_dynamic_controls(processor: SignRecognitionProcessor, key_prefix: str) -> None:
+    b1, b2 = st.columns([2, 1.3])
+    if b1.button(
+        f"🎬 Bắt đầu ghi động ({prep_sec:.1f}s chuẩn bị + {record_sec:.1f}s ghi)",
+        type="primary",
+        key=f"{key_prefix}_start_dyn",
+        use_container_width=True,
+    ):
+        processor.start_dynamic_recording()
+    if b2.button(
+        "⏹️ Dừng sớm & Nhận diện",
+        key=f"{key_prefix}_stop_dyn",
+        use_container_width=True,
+    ):
+        processor.stop_and_predict_now()
+
+
+def render_dynamic_progress(phase: str, rem_prep: float, rem_rec: float, total_rec: float, n_frames: int) -> None:
+    if phase == "COUNTDOWN":
+        st.progress(0.0, text=f"⏳ Chuẩn bị bàn tay... còn {rem_prep:.1f} giây")
+    elif phase == "RECORDING":
+        ratio = min(1.0, max(0.0, (total_rec - rem_rec) / max(total_rec, 0.1)))
+        st.progress(ratio, text=f"🔴 Đang ghi: còn {rem_rec:.1f}s — đã thu {n_frames} khung hình tay")
 
 
 # ==================== CHỌN 1 TRONG 4 CHẾ ĐỘ ====================
@@ -231,7 +377,7 @@ if mode_choice == "A. Luyện tập tự do":
     free_type = st.selectbox(
         "Chọn nhóm ký hiệu muốn nhận diện tự do:",
         avail_types,
-        format_func=lambda t: "Ký hiệu tĩnh (Static — giữ tay)" if t == "static" else "Ký hiệu động (Dynamic — 20 khung hình)",
+        format_func=lambda t: "Ký hiệu tĩnh (Static — giữ tay)" if t == "static" else "Ký hiệu động (Dynamic — ghi theo thời gian)",
     )
 
     tab_cam, tab_snap = st.tabs(["🎥 Camera thời gian thực (WebRTC)", "📸 Chụp ảnh dự phòng (Static)"])
@@ -240,22 +386,21 @@ if mode_choice == "A. Luyện tập tự do":
             key="free-practice-cam",
             video_processor_factory=SignRecognitionProcessor,
             rtc_configuration=RTC_CONFIG,
-            media_stream_constraints={"video": True, "audio": False},
+            media_stream_constraints=MEDIA_CONSTRAINTS,
             async_processing=True,
         )
         if ctx.video_processor:
-            ctx.video_processor.configure(free_type, "", conf_threshold)
+            ctx.video_processor.configure(free_type, "", conf_threshold, prep_sec, record_sec, mirror_cam)
             if free_type == "dynamic":
-                if st.button("🎬 Bắt đầu ghi 20 khung hình ký hiệu động", type="primary"):
-                    ctx.video_processor.start_dynamic_recording()
+                render_dynamic_controls(ctx.video_processor, "free")
 
-            @st.fragment(run_every=1)
+            @st.fragment(run_every=0.5)
             def free_live_box():
                 if not ctx.video_processor:
                     return
-                hand_ok, lbl, conf, status, buf_len, is_rec = ctx.video_processor.get_state()
-                if free_type == "dynamic" and is_rec:
-                    st.progress(buf_len / DYNAMIC_SEQ_LEN, text=f"Đang thu: {buf_len}/{DYNAMIC_SEQ_LEN} khung hình")
+                hand_ok, lbl, conf, status, n_fr, phase, rem_p, rem_r, tot_r = ctx.video_processor.get_state()
+                if free_type == "dynamic":
+                    render_dynamic_progress(phase, rem_p, rem_r, tot_r, n_fr)
                 render_status_box(hand_ok, lbl, conf, status)
                 if status == "OK" and lbl:
                     if st.button("Lưu lượt luyện tập này vào lịch sử", key="save_free_log"):
@@ -320,14 +465,14 @@ elif mode_choice == "B. Luyện tập theo bài học":
     if target_code not in all_supported_codes:
         st.warning(
             f"Ký hiệu `{target_code}` chưa nằm trong tập lớp của mô hình AI đang kích hoạt. "
-            "Admin cần bổ sung mẫu dữ liệu và huấn luyện lại mô hình để nhận diện ký hiệu này."
+            "Admin cần bổ sung mẫu dữ liệu và huấn luyện lại mô hình."
         )
         st.stop()
 
     c_info, c_cam = st.columns([1, 1.6], gap="large")
     with c_info:
         st.subheader(f"Mục tiêu: {target_sign['name']} (`{target_code}`)")
-        st.write(f"**Loại:** {'Ký hiệu tĩnh' if target_type == 'static' else 'Ký hiệu động (20 khung hình)'}")
+        st.write(f"**Loại:** {'Ký hiệu tĩnh' if target_type == 'static' else 'Ký hiệu động'}")
         st.write(f"**Hướng dẫn:** {target_sign['description']}")
 
     with c_cam:
@@ -337,22 +482,21 @@ elif mode_choice == "B. Luyện tập theo bài học":
                 key="lesson-practice-cam",
                 video_processor_factory=SignRecognitionProcessor,
                 rtc_configuration=RTC_CONFIG,
-                media_stream_constraints={"video": True, "audio": False},
+                media_stream_constraints=MEDIA_CONSTRAINTS,
                 async_processing=True,
             )
             if ctx.video_processor:
-                ctx.video_processor.configure(target_type, target_code, conf_threshold)
+                ctx.video_processor.configure(target_type, target_code, conf_threshold, prep_sec, record_sec, mirror_cam)
                 if target_type == "dynamic":
-                    if st.button("🎬 Ghi 20 khung hình thực hiện ký hiệu", type="primary"):
-                        ctx.video_processor.start_dynamic_recording()
+                    render_dynamic_controls(ctx.video_processor, "lesson")
 
-                @st.fragment(run_every=1)
+                @st.fragment(run_every=0.5)
                 def lesson_live_box():
                     if not ctx.video_processor:
                         return
-                    hand_ok, lbl, conf, status, buf_len, is_rec = ctx.video_processor.get_state()
-                    if target_type == "dynamic" and is_rec:
-                        st.progress(buf_len / DYNAMIC_SEQ_LEN, text=f"Đang thu: {buf_len}/{DYNAMIC_SEQ_LEN} khung hình")
+                    hand_ok, lbl, conf, status, n_fr, phase, rem_p, rem_r, tot_r = ctx.video_processor.get_state()
+                    if target_type == "dynamic":
+                        render_dynamic_progress(phase, rem_p, rem_r, tot_r, n_fr)
                     render_status_box(hand_ok, lbl, conf, status, target_code=target_code)
                     if status in ("OK", "UNCERTAIN") and lbl:
                         if st.button("Ghi nhận lượt thực hành này", key="save_lesson_practice"):
@@ -373,7 +517,7 @@ elif mode_choice == "B. Luyện tập theo bài học":
 
         with tab_snap:
             if target_type != "static":
-                st.info("Ký hiệu động cần ghi chuỗi 20 khung hình trên tab Camera thời gian thực.")
+                st.info("Ký hiệu động cần ghi trên tab Camera thời gian thực.")
             else:
                 snap = st.camera_input("Chụp ảnh cử chỉ tay", key=f"lesson_snap_{target_sign['id']}")
                 if snap is not None:
@@ -460,7 +604,12 @@ else:
         st.subheader("Thiết lập bài kiểm tra mới")
         c1, c2 = st.columns(2)
         chosen_level = c1.selectbox("Chọn cấp độ kiểm tra", LESSON_LEVELS) if is_level_mode else None
-        num_q = c2.slider("Số câu hỏi", min_value=3, max_value=min(10, max(3, len(all_supported_codes))), value=min(5, len(all_supported_codes)))
+        num_q = c2.slider(
+            "Số câu hỏi",
+            min_value=3,
+            max_value=min(10, max(3, len(all_supported_codes))),
+            value=min(5, len(all_supported_codes)),
+        )
 
         if st.button("🚀 Bắt đầu bài kiểm tra", type="primary"):
             qid, q_list, msg = create_quiz_for_user(
@@ -494,7 +643,7 @@ else:
             st.subheader(f"Thực hiện: {cur_q['name']}")
             st.markdown(f"- **Mã ký hiệu:** `{cur_q['sign_code']}`")
             st.markdown(f"- **Cấp độ:** {cur_q['level']}")
-            st.markdown(f"- **Loại:** {'Tĩnh (Static)' if cur_q['sign_type'] == 'static' else 'Động (Dynamic — 20 khung hình)'}")
+            st.markdown(f"- **Loại:** {'Tĩnh (Static)' if cur_q['sign_type'] == 'static' else 'Động (Dynamic)'}")
             with st.expander("Xem gợi ý mô tả"):
                 st.write(cur_q["description"] or "Không có mô tả thêm.")
 
@@ -513,22 +662,23 @@ else:
                     key="quiz-cam",
                     video_processor_factory=SignRecognitionProcessor,
                     rtc_configuration=RTC_CONFIG,
-                    media_stream_constraints={"video": True, "audio": False},
+                    media_stream_constraints=MEDIA_CONSTRAINTS,
                     async_processing=True,
                 )
                 if ctx.video_processor:
-                    ctx.video_processor.configure(cur_q["sign_type"], cur_q["sign_code"], conf_threshold)
+                    ctx.video_processor.configure(
+                        cur_q["sign_type"], cur_q["sign_code"], conf_threshold, prep_sec, record_sec, mirror_cam
+                    )
                     if cur_q["sign_type"] == "dynamic":
-                        if st.button("🎬 Bắt đầu ghi 20 khung hình", type="primary"):
-                            ctx.video_processor.start_dynamic_recording()
+                        render_dynamic_controls(ctx.video_processor, f"quiz_{idx}")
 
-                    @st.fragment(run_every=1)
+                    @st.fragment(run_every=0.5)
                     def quiz_live_box():
                         if not ctx.video_processor:
                             return
-                        hand_ok, lbl, conf, status, buf_len, is_rec = ctx.video_processor.get_state()
-                        if cur_q["sign_type"] == "dynamic" and is_rec:
-                            st.progress(buf_len / DYNAMIC_SEQ_LEN, text=f"Đang thu: {buf_len}/{DYNAMIC_SEQ_LEN} khung hình")
+                        hand_ok, lbl, conf, status, n_fr, phase, rem_p, rem_r, tot_r = ctx.video_processor.get_state()
+                        if cur_q["sign_type"] == "dynamic":
+                            render_dynamic_progress(phase, rem_p, rem_r, tot_r, n_fr)
                         render_status_box(hand_ok, lbl, conf, status, target_code=cur_q["sign_code"])
                         if st.button("✅ Chốt câu trả lời này", key=f"submit_q_{idx}", type="primary"):
                             advance_quiz(lbl or "NO_HAND", conf, status)

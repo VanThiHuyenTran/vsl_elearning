@@ -23,7 +23,9 @@ REPORTS_DIR = BASE_DIR / "reports"
 
 # Cấu hình AI & nhận diện
 CONFIDENCE_THRESHOLD = 0.70
-DYNAMIC_SEQ_LEN = 20
+DYNAMIC_SEQ_LEN = 24       # Số bước nội suy quỹ đạo đưa vào mô hình AI
+DYNAMIC_PREP_SEC = 1.5     # Đếm ngược chuẩn bị sau khi bấm nút (giây)
+DYNAMIC_RECORD_SEC = 3.5   # Thời gian ghi mặc định cho 1 ký hiệu động (giây)
 MAX_STATIC_FRAMES_PER_VIDEO = 40
 
 # Tài khoản quản trị mặc định (ưu tiên lấy từ biến môi trường)

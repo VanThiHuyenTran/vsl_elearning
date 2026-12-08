@@ -8,7 +8,7 @@ import joblib
 import mediapipe as mp
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
 from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
@@ -35,10 +35,11 @@ mp_hands = mp.solutions.hands
 mp_drawing = mp.solutions.drawing_utils
 
 STATIC_FEATURE_DIM = 63
-DYNAMIC_FEATURE_DIM = STATIC_FEATURE_DIM + (DYNAMIC_SEQ_LEN * 2)  # 63 hình dáng tay + 40 quỹ đạo = 103
+# 3 mốc dáng tay (189) + quỹ đạo 24 bước Cổ tay & Ngón trỏ (96) + 8 đặc trưng động học = 293
+DYNAMIC_FEATURE_DIM = (STATIC_FEATURE_DIM * 3) + (DYNAMIC_SEQ_LEN * 4) + 8
 
 
-# -------------------- 1. CHUẨN HÓA ĐẶC TRƯNG --------------------
+# -------------------- 1. CHUẨN HÓA & CẮT FRAME CHUYỂN ĐỘNG --------------------
 def normalize_static_landmarks(landmarks_21x3: np.ndarray) -> np.ndarray:
     """Chuẩn hóa 21 điểm khớp bàn tay theo cổ tay (khớp 0) -> vector 63 chiều."""
     pts = np.asarray(landmarks_21x3, dtype=np.float32).reshape(21, 3)
@@ -49,45 +50,114 @@ def normalize_static_landmarks(landmarks_21x3: np.ndarray) -> np.ndarray:
     return (relative / max_dist).flatten()
 
 
-def normalize_dynamic_trajectory(points_nx2: np.ndarray, target_len: int = DYNAMIC_SEQ_LEN) -> np.ndarray:
-    """Nội suy quỹ đạo đầu ngón trỏ (khớp 8) về đúng 20 điểm tương đối -> vector 40 chiều."""
+def _resample_2d(points_nx2: np.ndarray, target_len: int) -> np.ndarray:
     pts = np.asarray(points_nx2, dtype=np.float32).reshape(-1, 2)
     if len(pts) == 0:
-        return np.zeros(target_len * 2, dtype=np.float32)
+        return np.zeros((target_len, 2), dtype=np.float32)
+    if len(pts) == target_len:
+        return pts.copy()
+    old_t = np.linspace(0.0, 1.0, len(pts))
+    new_t = np.linspace(0.0, 1.0, target_len)
+    xs = np.interp(new_t, old_t, pts[:, 0])
+    ys = np.interp(new_t, old_t, pts[:, 1])
+    return np.stack([xs, ys], axis=1).astype(np.float32)
 
-    if len(pts) != target_len:
-        old_t = np.linspace(0, 1, len(pts))
-        new_t = np.linspace(0, 1, target_len)
-        xs = np.interp(new_t, old_t, pts[:, 0])
-        ys = np.interp(new_t, old_t, pts[:, 1])
-        pts = np.stack([xs, ys], axis=1)
 
-    relative = pts - pts[0]
-    max_span = float(np.max(np.linalg.norm(relative, axis=1)))
-    if max_span < 1e-6:
-        max_span = 1.0
-    return (relative / max_span).flatten()
+def trim_active_motion(seq_nx21x3: np.ndarray) -> np.ndarray:
+    """Tự động cắt bỏ đoạn tay đứng yên thừa ở đầu và cuối clip, giữ trọn pha chuyển động chính."""
+    seq = np.asarray(seq_nx21x3, dtype=np.float32)
+    n = len(seq)
+    if n < 8:
+        return seq
+
+    key_joints = [0, 4, 8, 12, 16, 20]  # Cổ tay + 5 đầu ngón tay
+    hand_scale = float(np.median(np.linalg.norm(seq[:, 9, :2] - seq[:, 0, :2], axis=1)))
+    hand_scale = max(hand_scale, 1e-4)
+
+    deltas = np.linalg.norm(
+        seq[1:, key_joints, :2] - seq[:-1, key_joints, :2], axis=-1
+    ).mean(axis=1)
+    speed = deltas / hand_scale
+
+    thr = max(0.015, float(np.percentile(speed, 75)) * 0.22)
+    active_idx = np.where(speed >= thr)[0]
+    if len(active_idx) < 4:
+        return seq
+
+    start = max(0, int(active_idx[0]) - 2)
+    end = min(n, int(active_idx[-1]) + 4)
+    if (end - start) < 6:
+        return seq
+    return seq[start:end]
+
+
+def _mean_shape_around(seq: np.ndarray, center_idx: int) -> np.ndarray:
+    lo = max(0, center_idx - 1)
+    hi = min(len(seq), center_idx + 2)
+    shapes = [normalize_static_landmarks(seq[i]) for i in range(lo, hi)]
+    return np.mean(shapes, axis=0).astype(np.float32)
 
 
 def extract_dynamic_feature(
     landmarks_seq_nx21x3: np.ndarray, target_len: int = DYNAMIC_SEQ_LEN
 ) -> np.ndarray:
     """
-    Trích xuất đặc trưng kết hợp 103 chiều cho cả 7 chữ có dấu phụ và 5 dấu thanh:
-    - 63 chiều đầu: hình dáng bàn tay chuẩn hóa trung bình (phân biệt chữ gốc AA/EE/OO/OW/UW/DD).
-    - 40 chiều sau: quỹ đạo di chuyển chuẩn hóa 20 bước của đầu ngón trỏ (phân biệt hướng vẽ dấu).
+    Trích xuất vector đặc trưng 293 chiều cho ký hiệu động phức tạp:
+    - 189 chiều: dáng tay chuẩn hóa tại 3 mốc (Đầu 15%, Giữa 50%, Cuối 85%).
+    - 96 chiều: quỹ đạo 24 bước của Cổ tay (#0) và Đầu ngón trỏ (#8) có ngưỡng sàn tỷ lệ bàn tay.
+    - 8 chiều: đặc trưng động học tổng hợp (vector dịch chuyển ròng, độ dài đường đi, tỷ lệ ngang/dọc).
     """
     seq = np.asarray(landmarks_seq_nx21x3, dtype=np.float32)
     if seq.ndim != 3 or seq.shape[0] == 0 or seq.shape[1:] != (21, 3):
         return np.zeros(DYNAMIC_FEATURE_DIM, dtype=np.float32)
 
-    norm_shapes = np.stack([normalize_static_landmarks(frame) for frame in seq], axis=0)
-    mean_shape_63 = np.mean(norm_shapes, axis=0).astype(np.float32)
+    seq = trim_active_motion(seq)
+    n = len(seq)
 
-    index_tips = seq[:, 8, :2]
-    traj_40 = normalize_dynamic_trajectory(index_tips, target_len=target_len)
+    hand_scale = float(np.median(np.linalg.norm(seq[:, 9, :2] - seq[:, 0, :2], axis=1)))
+    hand_scale = max(hand_scale, 1e-4)
 
-    return np.concatenate([mean_shape_63, traj_40], axis=0).astype(np.float32)
+    # 1. Dáng tay ở 3 mốc thời gian (189 chiều)
+    idx_start = int(round((n - 1) * 0.15))
+    idx_mid = int(round((n - 1) * 0.50))
+    idx_end = int(round((n - 1) * 0.85))
+    shape_start = _mean_shape_around(seq, idx_start)
+    shape_mid = _mean_shape_around(seq, idx_mid)
+    shape_end = _mean_shape_around(seq, idx_end)
+
+    # 2. Quỹ đạo Cổ tay (#0) & Đầu ngón trỏ (#8) nội suy về target_len bước (96 chiều)
+    wrist_seq = _resample_2d(seq[:, 0, :2], target_len)
+    index_seq = _resample_2d(seq[:, 8, :2], target_len)
+
+    wrist_rel = wrist_seq - wrist_seq[0]
+    index_rel = index_seq - index_seq[0]
+
+    w_span = float(np.max(np.linalg.norm(wrist_rel, axis=1)))
+    i_span = float(np.max(np.linalg.norm(index_rel, axis=1)))
+    # Ngưỡng sàn = 0.5 * kích thước bàn tay để không phóng đại rung tay ở dấu biên độ nhỏ
+    norm_denom = max(w_span, i_span, hand_scale * 0.5, 1e-4)
+
+    wrist_traj = (wrist_rel / norm_denom).flatten()
+    index_traj = (index_rel / norm_denom).flatten()
+
+    # 3. 8 đặc trưng động học tổng hợp (bất biến khoảng cách camera)
+    w_net = (wrist_seq[-1] - wrist_seq[0]) / hand_scale
+    i_net = (index_seq[-1] - index_seq[0]) / hand_scale
+    w_path = float(np.sum(np.linalg.norm(np.diff(wrist_seq, axis=0), axis=1))) / hand_scale
+    i_path = float(np.sum(np.linalg.norm(np.diff(index_seq, axis=0), axis=1))) / hand_scale
+    i_span_ratio = i_span / hand_scale
+    x_rng = float(np.ptp(index_seq[:, 0]))
+    y_rng = float(np.ptp(index_seq[:, 1]))
+    hv_ratio = (x_rng - y_rng) / (x_rng + y_rng + 1e-4)
+
+    kinematics = np.array(
+        [w_net[0], w_net[1], i_net[0], i_net[1], w_path, i_path, i_span_ratio, hv_ratio],
+        dtype=np.float32,
+    )
+
+    return np.concatenate(
+        [shape_start, shape_mid, shape_end, wrist_traj, index_traj, kinematics], axis=0
+    ).astype(np.float32)
 
 
 # -------------------- 2. TRÍCH XUẤT LANDMARKS TỪ ẢNH & VIDEO --------------------
@@ -116,10 +186,7 @@ def extract_static_from_image(
 def extract_samples_from_video(
     video_path: Path, sign_type: str
 ) -> Tuple[List[Tuple[List[float], Optional[str]]], int]:
-    """
-    Trích xuất mẫu landmarks chuẩn hóa từ 1 file video.
-    Trả về: (danh_sách_(feature_vector, handedness), số_khung_hình_lỗi_không_thấy_tay).
-    """
+    """Trích xuất mẫu landmarks chuẩn hóa từ 1 file video."""
     cap = cv2.VideoCapture(str(video_path))
     frames = []
     while True:
@@ -187,32 +254,91 @@ def extract_samples_from_video(
 # -------------------- 3. LÀM SẠCH & HUẤN LUYỆN MÔ HÌNH --------------------
 def _build_classifier(algorithm: str):
     if algorithm == "RandomForest":
-        return RandomForestClassifier(n_estimators=200, random_state=42, n_jobs=-1)
+        return RandomForestClassifier(
+            n_estimators=250, class_weight="balanced", random_state=42, n_jobs=-1
+        )
     if algorithm == "MLP":
         return Pipeline(
             [
                 ("scaler", StandardScaler()),
-                ("clf", MLPClassifier(hidden_layer_sizes=(128, 64), max_iter=500, random_state=42)),
+                (
+                    "clf",
+                    MLPClassifier(
+                        hidden_layer_sizes=(128, 64),
+                        alpha=0.01,
+                        max_iter=600,
+                        random_state=42,
+                    ),
+                ),
             ]
         )
     if algorithm == "SVM":
         return Pipeline(
             [
                 ("scaler", StandardScaler()),
-                ("clf", SVC(kernel="rbf", C=5.0, probability=True, random_state=42)),
+                (
+                    "clf",
+                    SVC(
+                        kernel="rbf",
+                        C=10.0,
+                        gamma="scale",
+                        class_weight="balanced",
+                        probability=True,
+                        random_state=42,
+                    ),
+                ),
             ]
+        )
+    if algorithm == "Ensemble":
+        svm_pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    SVC(
+                        kernel="rbf",
+                        C=10.0,
+                        gamma="scale",
+                        class_weight="balanced",
+                        probability=True,
+                        random_state=42,
+                    ),
+                ),
+            ]
+        )
+        mlp_pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    MLPClassifier(
+                        hidden_layer_sizes=(128, 64),
+                        alpha=0.01,
+                        max_iter=600,
+                        random_state=42,
+                    ),
+                ),
+            ]
+        )
+        rf_clf = RandomForestClassifier(
+            n_estimators=250, class_weight="balanced", random_state=42, n_jobs=-1
+        )
+        return VotingClassifier(
+            estimators=[("svm", svm_pipe), ("mlp", mlp_pipe), ("rf", rf_clf)],
+            voting="soft",
+            weights=[2, 2, 1],
         )
     raise ValueError(f"Thuật toán không được hỗ trợ: {algorithm}")
 
 
 def _augment_training_only(
-    X_train: np.ndarray, y_train: np.ndarray, copies: int = 3, noise_std: float = 0.015
+    X_train: np.ndarray, y_train: np.ndarray, copies: int = 4, noise_std: float = 0.018
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Chỉ tăng cường nhẹ trên tập Train, tuyệt đối không đụng tập Validation/Test."""
+    """Tăng cường dữ liệu trên tập Train (tuyệt đối không đụng Validation/Test)."""
     rng = np.random.default_rng(42)
     X_list, y_list = [X_train], [y_train]
     for _ in range(copies):
-        scale = rng.uniform(0.96, 1.04, size=(len(X_train), 1))
+        scale = rng.uniform(0.95, 1.05, size=(len(X_train), 1))
         noise = rng.normal(0.0, noise_std, size=X_train.shape)
         X_list.append((X_train * scale + noise).astype(np.float32))
         y_list.append(y_train)
@@ -223,17 +349,9 @@ def train_and_register_model(
     model_type: str,
     algorithm: str,
     trained_by_user_id: Optional[int],
-    use_augmentation: bool = False,
+    use_augmentation: bool = True,
     notes: str = "",
 ) -> Tuple[bool, str, Optional[Dict]]:
-    """
-    Quy trình huấn luyện chuẩn:
-    1. Đọc mẫu thực tế từ bảng sign_samples (không mất dữ liệu cũ).
-    2. Làm sạch NaN/Inf, kiểm tra đúng số chiều (63 hoặc 103), khử trùng lặp.
-    3. Chia Train / Validation / Test.
-    4. Huấn luyện, đánh giá Accuracy, Precision, Recall, F1, Confusion Matrix.
-    5. Lưu checkpoint mới với is_active=False (không ghi đè model đang chạy).
-    """
     expected_dim = STATIC_FEATURE_DIM if model_type == "static" else DYNAMIC_FEATURE_DIM
 
     with get_session() as db:
@@ -265,6 +383,10 @@ def train_and_register_model(
                 invalid_removed += 1
 
         if not valid_vectors:
+            msg = (
+                f"Không có mẫu hợp lệ đúng {expected_dim} chiều. "
+                "Nếu bạn vừa nâng cấp chuẩn Dynamic 293 chiều, hãy vào Tab 1 bấm 'Trích xuất lại mẫu Dynamic'."
+            )
             db.add(
                 ModelTrainingHistory(
                     model_type=model_type,
@@ -272,12 +394,12 @@ def train_and_register_model(
                     total_samples=total_raw,
                     removed_invalid=invalid_removed,
                     status="failed",
-                    notes="Không có mẫu dữ liệu hợp lệ nào trong CSDL.",
+                    notes=msg,
                     trained_by=trained_by_user_id,
                 )
             )
             db.commit()
-            return False, "Chưa có dữ liệu mẫu hợp lệ để huấn luyện. Hãy thu thập dữ liệu trước.", None
+            return False, msg, None
 
         df = pd.DataFrame(valid_vectors)
         df["label"] = valid_labels
@@ -290,7 +412,7 @@ def train_and_register_model(
 
         class_counts = df_clean["label"].value_counts()
         if len(class_counts) < 2:
-            msg = f"Cần ít nhất 2 ký hiệu khác nhau để huấn luyện (hiện chỉ có {len(class_counts)} ký hiệu)."
+            msg = f"Cần ít nhất 2 ký hiệu khác nhau để huấn luyện (hiện chỉ có {len(class_counts)})."
             db.add(
                 ModelTrainingHistory(
                     model_type=model_type,
@@ -311,8 +433,7 @@ def train_and_register_model(
             low_classes = class_counts[class_counts < 3].to_dict()
             msg = (
                 "Không đủ mẫu để chia Train/Validation/Test trung thực. "
-                f"Mỗi ký hiệu cần tối thiểu 3 mẫu độc lập (hiện bị thiếu ở: {low_classes}). "
-                "Vui lòng thu thập thêm clip/ảnh cho các ký hiệu này."
+                f"Mỗi ký hiệu cần tối thiểu 3 mẫu độc lập (đang thiếu ở: {low_classes})."
             )
             db.add(
                 ModelTrainingHistory(
@@ -349,8 +470,9 @@ def train_and_register_model(
             random_state=42,
         )
 
+        aug_copies = 4 if model_type == "dynamic" else 2
         X_fit, y_fit = (
-            _augment_training_only(X_train, y_train, copies=2, noise_std=0.015)
+            _augment_training_only(X_train, y_train, copies=aug_copies, noise_std=0.018)
             if use_augmentation
             else (X_train, y_train)
         )
@@ -396,7 +518,7 @@ def train_and_register_model(
         db.add(ai_model)
         db.flush()
 
-        extra_note = f"Val Acc: {val_acc:.2%}. Augmentation trên Train: {use_augmentation}. {notes}".strip()
+        extra_note = f"Dim={expected_dim}. Val Acc: {val_acc:.2%}. Aug: {use_augmentation}. {notes}".strip()
         db.add(
             ModelTrainingHistory(
                 ai_model_id=ai_model.id,
@@ -435,7 +557,7 @@ def train_and_register_model(
         }
         return (
             True,
-            f"Huấn luyện thành công phiên bản `{version_name}` (Test Acc: {test_acc:.2%}). "
+            f"Huấn luyện thành công `{version_name}` (Test Acc: {test_acc:.2%}). "
             "Hãy kiểm tra chỉ số rồi nhấn Kích hoạt để áp dụng.",
             report,
         )
@@ -443,7 +565,6 @@ def train_and_register_model(
 
 # -------------------- 4. QUẢN LÝ PHIÊN BẢN & SUY LUẬN --------------------
 def activate_model_version(model_id: int) -> Tuple[bool, str]:
-    """Kích hoạt phiên bản mới hoặc quay lại (rollback) phiên bản cũ an toàn."""
     with get_session() as db:
         target = db.query(AIModel).filter_by(id=int(model_id)).first()
         if not target:
@@ -489,11 +610,6 @@ def list_model_versions(model_type: Optional[str] = None) -> List[Dict]:
 
 
 class SignPredictor:
-    """
-    Chỉ sử dụng mô hình đang được Admin kích hoạt (is_active=True).
-    Không giả lập kết quả khi chưa có mô hình; áp dụng ngưỡng tin cậy để tránh đoán bừa.
-    """
-
     def __init__(self, confidence_threshold: float = CONFIDENCE_THRESHOLD) -> None:
         self.threshold = confidence_threshold
         self.static_model = None
@@ -530,7 +646,6 @@ class SignPredictor:
                     self.dynamic_meta = meta
 
     def predict_static(self, landmarks_21x3: np.ndarray) -> Tuple[Optional[str], float, str]:
-        """Trả về (sign_code | None, confidence, status: 'OK' | 'UNCERTAIN' | 'NO_MODEL')."""
         if self.static_model is None:
             return None, 0.0, "NO_MODEL"
 
@@ -549,11 +664,14 @@ class SignPredictor:
         return label, conf, "OK"
 
     def predict_dynamic(self, landmarks_seq_nx21x3: np.ndarray) -> Tuple[Optional[str], float, str]:
-        """Input: mảng (N, 21, 3) thu từ N khung hình liên tiếp."""
         if self.dynamic_model is None:
             return None, 0.0, "NO_MODEL"
 
         feat = extract_dynamic_feature(landmarks_seq_nx21x3, target_len=DYNAMIC_SEQ_LEN).reshape(1, -1)
+        expected = getattr(self.dynamic_model, "n_features_in_", feat.shape[1])
+        if feat.shape[1] != expected:
+            return None, 0.0, "DIM_MISMATCH"
+
         if hasattr(self.dynamic_model, "predict_proba"):
             probs = self.dynamic_model.predict_proba(feat)[0]
             best_i = int(np.argmax(probs))

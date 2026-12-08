@@ -117,17 +117,18 @@ with tab_import:
         )
 
     st.divider()
-    st.subheader("2. Nạp thêm clip huấn luyện AI từ thư mục `data/datasets/`")
-    st.write(
-        "Các clip quay bổ sung đặt trong `data/datasets/static/<MÃ_KÝ_HIỆU>/` hoặc `data/datasets/dynamic/<MÃ_KÝ_HIỆU>/` "
-        "sẽ được trích xuất cộng dồn vào bảng `sign_samples` mà **không** hiển thị lên trang bài học."
-    )
-    if st.button("📂 Quét & Nạp mẫu bổ sung từ `data/datasets/`"):
-        with st.spinner("Đang trích xuất dữ liệu bổ sung..."):
-            res2 = import_extra_datasets_folder(admin_user["id"])
+    st.subheader("3. Làm mới toàn bộ mẫu Dynamic sang chuẩn 293 chiều")
+    st.caption("Chỉ dùng sau khi nâng cấp thuật toán trích xuất đặc trưng động. Không ảnh hưởng đến bài học hay mẫu Static.")
+    if st.button("♻️ Xóa mẫu Dynamic cũ & Trích xuất lại toàn bộ (293 chiều)"):
+        with st.spinner("Đang xóa mẫu Dynamic cũ và trích xuất lại từ data/videos/ + data/datasets/..."):
+            with get_session() as db:
+                removed = db.query(SignSample).filter_by(sample_type="dynamic").delete()
+                db.commit()
+            res_vid = import_videos_folder_to_db(created_by=admin_user["id"])
+            res_ds = import_extra_datasets_folder(admin_user["id"])
         st.success(
-            f"Đã xử lý **{res2['videos_processed']}** clip bổ sung, cộng thêm **{res2['samples_added']}** mẫu hợp lệ "
-            f"(không thấy tay: {res2['invalid_frames']}, thư mục chưa khớp mã ký hiệu: {res2['skipped_unknown_sign']})."
+            f"Đã xóa {removed} mẫu cũ và trích xuất lại tổng cộng "
+            f"**{res_vid['samples_added'] + res_ds['samples_added']}** mẫu Dynamic chuẩn 293 chiều!"
         )
 
 
@@ -376,9 +377,13 @@ with tab_ai:
         tr_type = t1.selectbox(
             "Nhóm mô hình",
             SIGN_TYPES,
-            format_func=lambda x: "Static (63 đặc trưng hình dáng tay)" if x == "static" else "Dynamic (103 đặc trưng: tay + quỹ đạo 20 bước)",
+            format_func=lambda x: (
+                "Static (63 đặc trưng hình dáng tay)"
+                if x == "static"
+                else "Dynamic (293 đặc trưng: 3 mốc tay + quỹ đạo + động học)"
+            ),
         )
-        tr_algo = t2.selectbox("Thuật toán phân loại", ["RandomForest", "MLP", "SVM"])
+        tr_algo = t2.selectbox("Thuật toán phân loại", ["Ensemble", "SVM", "MLP", "RandomForest"])
         tr_aug = t3.checkbox("Tăng cường dữ liệu nhẹ trên tập Train", value=True)
         tr_notes = st.text_input("Ghi chú phiên bản huấn luyện", placeholder="VD: Bổ sung thêm clip nhóm quay lần 2")
         submit_train = st.form_submit_button("🧠 Bắt đầu Huấn luyện & Đánh giá", type="primary")
