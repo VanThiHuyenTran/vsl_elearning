@@ -21,20 +21,21 @@ init_db()
 render_nav()
 
 def render_media_video(video_path: str, start_sec: int = 0, end_sec: int = 0) -> None:
-    if video_path.startswith(("http://", "https://")):
+    clean_path = (video_path or "").strip().replace("\\", "/")
+    if clean_path.startswith(("http://", "https://")):
         if end_sec > start_sec:
-            st.video(video_path, start_time=start_sec, end_time=end_sec)
+            st.video(clean_path, start_time=start_sec, end_time=end_sec)
         else:
-            st.video(video_path, start_time=start_sec)
+            st.video(clean_path, start_time=start_sec)
         return
 
-    full_p = BASE_DIR / video_path
+    full_p = BASE_DIR / clean_path
     if not full_p.exists():
-        st.error(f"Không tìm thấy tệp video tại `{video_path}`.")
+        st.error(f"Không tìm thấy tệp video tại `{clean_path}`.")
         return
     size_bytes = full_p.stat().st_size
     if size_bytes == 0:
-        st.error(f"Tệp `{video_path}` bị rỗng (0 KB).")
+        st.error(f"Tệp `{clean_path}` bị rỗng (0 KB).")
         return
 
     mime_map = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/mp4"}
@@ -44,9 +45,9 @@ def render_media_video(video_path: str, start_sec: int = 0, end_sec: int = 0) ->
         b64 = base64.b64encode(full_p.read_bytes()).decode("ascii")
         st.markdown(
             f"""
-            <video controls playsinline preload="metadata"
+            <video src="data:{mime};base64,{b64}"
+                   controls playsinline preload="metadata"
                    style="width:100%; max-height:480px; border-radius:10px; background:#000;">
-                <source src="data:{mime};base64,{b64}" type="{mime}">
                 Trình duyệt không hỗ trợ phát video này.
             </video>
             """,
