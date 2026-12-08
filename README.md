@@ -2,10 +2,10 @@
 
 Ứng dụng web tương tác hỗ trợ học tập, luyện tập và kiểm tra Ngôn ngữ Ký hiệu Việt Nam (34 ký hiệu gồm 19 chữ cái tĩnh và 15 ký hiệu động) tích hợp trí tuệ nhân tạo thời gian thực, cơ sở dữ liệu quan hệ 16 bảng và bảng phân tích tiến độ học tập.
 
-- **Link triển khai trực tuyến:** `https://[ten-app-cua-nhom].streamlit.app`
-- **Link bộ dữ liệu video tự thu (Google Drive):** `[dan-link-drive-thu-muc-datasets]`
+- **Link triển khai trực tuyến:** `https://vanthihuyentran-ranglearn-vsl-elearning.streamlit.app/`
+- **Link bộ dữ liệu video tự thu (Google Drive):** `https://drive.google.com/drive/folders/1yX1_dWqvsfVpBo1xTaqQ7sMHFdDHqF7X?usp=sharing`
 - **Tài khoản demo Quản trị viên:** `admin` / `Admin@123`
-- **Tài khoản demo Học viên:** `[ten-tk-hoc-vien]` / `[mat-khau-hoc-vien]`
+- **Tài khoản demo Học viên:** `tạo ở mục đăng ký`
 
 ---
 
@@ -62,3 +62,19 @@ vsl_elearning/
 └── packages.txt                # Gói hệ thống Linux cho Streamlit Cloud
 
 ## 4. Hướng dẫn cài đặt và chạy chương trình
+Yêu cầu môi trường Python 3.11
+
+# 1. Tải mã nguồn về máy
+git clone https://github.com/VanThiHuyenTran/vsl_elearning.git
+cd vsl_elearning
+
+# 2. Tạo và kích hoạt môi trường ảo (Windows PowerShell)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 3. Cài đặt thư viện
+pip install -r requirements.txt
+
+# 4. Chạy ứng dụng web
+streamlit run app.py
+
