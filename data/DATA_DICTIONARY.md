@@ -20,7 +20,7 @@ Hệ thống sử dụng hai nguồn dữ liệu video kết hợp để phục 
    * **Vị trí lưu trữ cục bộ:**
      * `data/datasets/static/<MÃ_KÝ_HIỆU>/*.mp4`
      * `data/datasets/dynamic/<MÃ_KÝ_HIỆU>/*.mp4`
-   * **Link lưu trữ bộ dữ liệu gốc (Google Drive):** `[Dán link Google Drive thư mục datasets tại đây]`
+   * **Link lưu trữ bộ dữ liệu gốc (Google Drive):** `https://drive.google.com/drive/folders/1yX1_dWqvsfVpBo1xTaqQ7sMHFdDHqF7X?usp=sharing`
 
 ### Định dạng tệp hỗ trợ
 * **Video:** `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`
