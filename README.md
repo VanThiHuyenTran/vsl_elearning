@@ -60,7 +60,7 @@ vsl_elearning/
 ├── tests/test_system.py        # Bộ kiểm thử tích hợp cơ bản
 ├── requirements.txt            # Danh sách thư viện Python
 └── packages.txt                # Gói hệ thống Linux cho Streamlit Cloud
-
+```
 ## 4. Hướng dẫn cài đặt và chạy chương trình
 Yêu cầu môi trường Python 3.11
 
