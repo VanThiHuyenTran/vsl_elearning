@@ -51,7 +51,7 @@ vsl_elearning/
 │   ├── ai_core.py              # Trích xuất đặc trưng 63D/293D, làm sạch, train & dự đoán
 │   └── ui_nav.py               # Thanh điều hướng đa trang
 ├── data/
-│   ├── videos/                 # 34 video từ điển chuẩn H.264 (19 static + 15 dynamic)
+│   ├── videos/                 # 34 video từ điển chuẩn H.264 (20 static + 14 dynamic)
 │   └── DATA_DICTIONARY.md      # Tài liệu mô tả nguồn dữ liệu và quy trình xử lý
 ├── database/
 │   ├── signlearn_ai.db         # CSDL SQLite đã nạp sẵn bài học & dữ liệu mẫu
